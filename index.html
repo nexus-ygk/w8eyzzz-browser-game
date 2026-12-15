@@ -3,7 +3,8 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>Neon Breach — by w8eyzzz</title>
+<title>Neon Breach v1.0.0 — by w8eyzzz</title>
+<meta name="description" content="Neon Breach: a neon cyber-arcade shooter by w8eyzzz. Defend the core from malware packets, worms and rootkit bosses." />
 <style>
   html, body { margin: 0; height: 100%; background: #07060d; overflow: hidden; font-family: "Courier New", monospace; color: #b8ffe6; }
   canvas { display: block; margin: 0 auto; background: radial-gradient(ellipse at center, #120b24 0%, #07060d 75%); }
@@ -13,20 +14,27 @@
   #overlay p { margin: 6px 0; color: #cfc6ff; }
   #overlay button { margin-top: 20px; padding: 12px 28px; font: inherit; font-size: 18px; color: #07060d; background: #00ffa3; border: none; border-radius: 6px; cursor: pointer; box-shadow: 0 0 18px #00ffa3; }
   .hidden { display: none !important; }
+  #ver { position: fixed; right: 10px; bottom: 6px; font-size: 12px; color: #6f6a8f; pointer-events: none; }
+  #boss { position: fixed; top: 40px; left: 50%; transform: translateX(-50%); width: min(420px, 70vw); height: 8px; border: 1px solid #ff3df2; border-radius: 4px; box-shadow: 0 0 10px #ff3df2; pointer-events: none; }
+  #boss i { display: block; height: 100%; width: 100%; background: #ff3df2; }
 </style>
 </head>
 <body>
 <div id="hud"><span id="score">SCORE 0</span><span id="level">LEVEL 1</span><span id="lives">INTEGRITY ♥♥♥</span></div>
+<div id="boss" class="hidden"><i id="bossbar"></i></div>
+<div id="ver">v1.0.0 · M: sound on</div>
 <canvas id="game"></canvas>
 <div id="overlay">
   <h1>NEON BREACH</h1>
-  <p>Defend the core. Shoot down incoming malware packets.</p>
-  <p>Move: ← → / A D &nbsp;·&nbsp; Shoot: SPACE / click &nbsp;·&nbsp; Pause: P</p>
+  <p id="intro">Defend the core. Shoot down incoming malware packets.</p>
+  <p>Move: ← → / A D &nbsp;·&nbsp; Shoot: SPACE / hold click or touch &nbsp;·&nbsp; Pause: P &nbsp;·&nbsp; Sound: M</p>
+  <p>Every 3rd level a ROOTKIT boss attacks. Green orbs restore integrity.</p>
   <p id="best"></p>
   <button id="start">START</button>
 </div>
 <script>
 (() => {
+  const VERSION = 'v1.0.0';
   const cvs = document.getElementById('game');
   const ctx = cvs.getContext('2d');
   const W = () => cvs.width, H = () => cvs.height;
@@ -35,15 +43,39 @@
 
   const $ = id => document.getElementById(id);
   const keys = {};
-  let state, best = 0;
-  try { best = +(localStorage.getItem('neonbreach_best') || 0); } catch (e) {}
+  let state, best = 0, muted = false, pointerDown = false;
+  try { best = +(localStorage.getItem('neonbreach_best') || 0); muted = localStorage.getItem('neonbreach_muted') === '1'; } catch (e) {}
+
+  // ---- sound: tiny WebAudio synth, no files (M toggles, remembered)
+  let AC = null;
+  function audio() { if (AC) { if (AC.state === 'suspended') AC.resume(); return; } try { AC = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) { AC = null; } }
+  function beep(freq, dur, type = 'square', vol = 0.05, slide = 0) {
+    if (!AC || muted) return;
+    const o = AC.createOscillator(), g = AC.createGain(), t = AC.currentTime;
+    o.type = type; o.frequency.setValueAtTime(freq, t); if (slide) o.frequency.exponentialRampToValueAtTime(Math.max(30, freq + slide), t + dur);
+    g.gain.setValueAtTime(vol, t); g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    o.connect(g); g.connect(AC.destination); o.start(t); o.stop(t + dur);
+  }
+  const SFX = {
+    shoot: () => beep(880, 0.06, 'square', 0.025, -400),
+    hit: () => beep(300, 0.05, 'triangle', 0.04),
+    pop: () => beep(520, 0.12, 'sawtooth', 0.04, -380),
+    worm: () => beep(220, 0.25, 'sawtooth', 0.06, -160),
+    hurt: () => beep(140, 0.35, 'square', 0.08, -90),
+    power: () => { beep(660, 0.1, 'sine', 0.06); setTimeout(() => beep(990, 0.14, 'sine', 0.06), 90); },
+    boss: () => { beep(110, 0.6, 'sawtooth', 0.08, 60); setTimeout(() => beep(90, 0.6, 'sawtooth', 0.08, 40), 300); },
+    bossDown: () => { for (let i = 0; i < 5; i++) setTimeout(() => beep(300 + i * 160, 0.18, 'square', 0.05), i * 90); },
+    over: () => beep(300, 0.9, 'triangle', 0.08, -250),
+  };
+  function syncVer() { $('ver').textContent = VERSION + ' · M: sound ' + (muted ? 'off' : 'on'); }
+  syncVer();
 
   function reset() {
     state = {
       player: { x: W() / 2, y: H() - 70, w: 36, h: 22, speed: 7, cooldown: 0 },
-      bullets: [], enemies: [], particles: [], powerups: [],
+      bullets: [], enemies: [], particles: [], powerups: [], shots: [],
       score: 0, lives: 3, level: 1, spawn: 0, tick: 0,
-      rapid: 0, running: true, paused: false,
+      rapid: 0, running: true, paused: false, boss: null, bossLevel: 0, flash: 0,
     };
   }
 
@@ -57,6 +89,16 @@
       vx: type === 'worm' ? (Math.random() - 0.5) * 3 : 0,
       hp: type === 'worm' ? 3 : 1,
     });
+  }
+
+  // ROOTKIT boss: arrives every 3rd level, sweeps side to side and drops red data shards
+  function spawnBoss() {
+    const tier = state.level / 3;
+    const hp = 30 + tier * 15;
+    state.boss = { x: W() / 2, y: -60, r: 46, hp, max: hp, vx: 1.6 + tier * 0.3, fire: 60, tier };
+    state.bossLevel = state.level;
+    SFX.boss();
+    $('boss').classList.remove('hidden');
   }
 
   function boom(x, y, color, n = 16) {
@@ -75,8 +117,20 @@
       state.bullets.push({ x: p.x + 14, y: p.y - 6, vy: -10, vx: 1 });
     }
     p.cooldown = state.rapid > 0 ? 6 : 12;
+    SFX.shoot();
   }
 
+  function loseLife(x, y, n) {
+    state.lives--; state.flash = 12; boom(x, y, '#ff4d4d', n); SFX.hurt();
+  }
+
+  function dropPowerup(x, y) {
+    const r = Math.random();
+    if (r < 0.06) state.powerups.push({ x, y, vy: 2, kind: 'overclock' });
+    else if (r < 0.085 && state.lives < 3) state.powerups.push({ x, y, vy: 2, kind: 'patch' });
+  }
+
+  // one fixed 60 Hz simulation step (the original moved per rendered frame, so 120/144 Hz screens ran the game 2x faster)
   function update() {
     const s = state, p = s.player;
     s.tick++;
@@ -84,13 +138,17 @@
     if (keys.ArrowRight || keys.d) p.x += p.speed;
     p.x = Math.max(p.w / 2, Math.min(W() - p.w / 2, p.x));
     p.y = H() - 70;
-    if (keys[' ']) shoot();
+    if (keys[' '] || pointerDown) shoot();
     if (p.cooldown > 0) p.cooldown--;
     if (s.rapid > 0) s.rapid--;
+    if (s.flash > 0) s.flash--;
 
-    s.spawn--;
-    if (s.spawn <= 0) { spawnEnemy(); s.spawn = Math.max(14, 60 - s.level * 5); }
     s.level = 1 + Math.floor(s.score / 500);
+    if (s.level % 3 === 0 && s.bossLevel !== s.level && !s.boss) spawnBoss();
+
+    // regular spawns slow down while a boss is on screen
+    s.spawn--;
+    if (s.spawn <= 0) { spawnEnemy(); s.spawn = Math.max(14, 60 - s.level * 5) * (s.boss ? 2.5 : 1); }
 
     s.bullets.forEach(b => { b.y += b.vy; b.x += b.vx || 0; });
     s.bullets = s.bullets.filter(b => b.y > -20);
@@ -102,28 +160,59 @@
 
     for (const e of s.enemies) {
       for (const b of s.bullets) {
+        if (e.dead) break; // fix: bullets in the same frame used to keep hitting an enemy that was already destroyed (double score)
         if (!b.dead && Math.hypot(b.x - e.x, b.y - e.y) < e.r) {
           b.dead = true; e.hp--;
           if (e.hp <= 0) {
             e.dead = true;
             s.score += e.type === 'worm' ? 50 : 10;
             boom(e.x, e.y, e.type === 'worm' ? '#ff3df2' : '#00ffa3');
-            if (Math.random() < 0.06) s.powerups.push({ x: e.x, y: e.y, vy: 2 });
-          }
+            e.type === 'worm' ? SFX.worm() : SFX.pop();
+            dropPowerup(e.x, e.y);
+          } else SFX.hit();
         }
       }
-      if (!e.dead && e.y > H() - 40) {
-        e.dead = true; s.lives--; boom(e.x, H() - 40, '#ff4d4d', 24);
-      } else if (!e.dead && Math.abs(e.x - p.x) < e.r + p.w / 2 && Math.abs(e.y - p.y) < e.r + p.h / 2) {
-        e.dead = true; s.lives--; boom(p.x, p.y, '#ff4d4d', 30);
-      }
+      if (e.dead) continue;
+      if (e.y > H() - 40) { e.dead = true; loseLife(e.x, H() - 40, 24); }
+      else if (Math.abs(e.x - p.x) < e.r + p.w / 2 && Math.abs(e.y - p.y) < e.r + p.h / 2) { e.dead = true; loseLife(p.x, p.y, 30); }
     }
     s.bullets = s.bullets.filter(b => !b.dead);
     s.enemies = s.enemies.filter(e => !e.dead);
 
+    // boss
+    const B = s.boss;
+    if (B) {
+      if (B.y < 90) B.y += 1.2;
+      B.x += B.vx; if (B.x < B.r || B.x > W() - B.r) { B.vx *= -1; B.x = Math.max(B.r, Math.min(W() - B.r, B.x)); }
+      if (--B.fire <= 0) {
+        B.fire = Math.max(28, 70 - B.tier * 8);
+        const dx = p.x - B.x, dy = p.y - B.y, L = Math.hypot(dx, dy) || 1, sp = 3.2 + B.tier * 0.4;
+        for (const off of [-0.25, 0, 0.25]) {
+          const a = Math.atan2(dy, dx) + off;
+          s.shots.push({ x: B.x, y: B.y + 30, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp });
+        }
+        beep(180, 0.08, 'square', 0.03);
+      }
+      for (const b of s.bullets) {
+        if (!b.dead && Math.hypot(b.x - B.x, b.y - B.y) < B.r) { b.dead = true; B.hp--; boom(b.x, b.y, '#ff3df2', 3); }
+      }
+      s.bullets = s.bullets.filter(b => !b.dead);
+      if (B.hp <= 0) {
+        s.score += 250 * B.tier; boom(B.x, B.y, '#ff3df2', 80); boom(B.x, B.y, '#ffd23f', 40); SFX.bossDown();
+        s.powerups.push({ x: B.x, y: B.y, vy: 2, kind: s.lives < 3 ? 'patch' : 'overclock' });
+        s.boss = null; s.shots = []; $('boss').classList.add('hidden');
+      } else $('bossbar').style.width = (B.hp / B.max * 100) + '%';
+    }
+    s.shots.forEach(q => { q.x += q.vx; q.y += q.vy; if (Math.abs(q.x - p.x) < p.w / 2 && Math.abs(q.y - p.y) < p.h) { q.dead = true; loseLife(p.x, p.y, 20); } });
+    s.shots = s.shots.filter(q => !q.dead && q.y < H() && q.x > -20 && q.x < W() + 20);
+
     s.powerups.forEach(u => {
       u.y += u.vy;
-      if (Math.abs(u.x - p.x) < 24 && Math.abs(u.y - p.y) < 24) { u.dead = true; s.rapid = 600; boom(u.x, u.y, '#ffd23f'); }
+      if (Math.abs(u.x - p.x) < 24 && Math.abs(u.y - p.y) < 24) {
+        u.dead = true; SFX.power();
+        if (u.kind === 'patch') { s.lives = Math.min(3, s.lives + 1); boom(u.x, u.y, '#5dff6a'); }
+        else { s.rapid = 600; boom(u.x, u.y, '#ffd23f'); }
+      }
     });
     s.powerups = s.powerups.filter(u => !u.dead && u.y < H());
 
@@ -159,49 +248,79 @@
       else ctx.strokeRect(-e.r / 2, -e.r / 2, e.r, e.r);
       ctx.restore();
     });
-    // powerups
-    ctx.fillStyle = '#ffd23f'; ctx.shadowColor = '#ffd23f';
-    s.powerups.forEach(u => { ctx.beginPath(); ctx.arc(u.x, u.y, 9, 0, Math.PI * 2); ctx.fill(); });
+    // boss: a spinning double octagon with a core
+    if (s.boss) {
+      const B = s.boss;
+      ctx.save(); ctx.translate(B.x, B.y); ctx.shadowColor = '#ff3df2'; ctx.shadowBlur = 24; ctx.strokeStyle = '#ff3df2'; ctx.lineWidth = 3;
+      for (const [rr, dir] of [[B.r, 1], [B.r * 0.62, -1.6]]) {
+        ctx.beginPath(); for (let i = 0; i < 8; i++) { const a = i * Math.PI / 4 + s.tick * 0.02 * dir; ctx.lineTo(Math.cos(a) * rr, Math.sin(a) * rr); } ctx.closePath(); ctx.stroke();
+      }
+      ctx.fillStyle = '#ff3df2'; ctx.beginPath(); ctx.arc(0, 0, 9 + Math.sin(s.tick * 0.2) * 2, 0, Math.PI * 2); ctx.fill();
+      ctx.restore();
+      ctx.fillStyle = '#ff3df2'; ctx.font = '12px Courier New'; ctx.textAlign = 'center'; ctx.fillText('ROOTKIT', B.x, B.y - B.r - 8);
+    }
+    ctx.fillStyle = '#ff4d4d'; ctx.shadowColor = '#ff4d4d';
+    s.shots.forEach(q => { ctx.beginPath(); ctx.arc(q.x, q.y, 5, 0, Math.PI * 2); ctx.fill(); });
+    // powerups: yellow = overclock (triple shot), green = patch (+1 integrity)
+    s.powerups.forEach(u => { const c = u.kind === 'patch' ? '#5dff6a' : '#ffd23f'; ctx.fillStyle = c; ctx.shadowColor = c; ctx.beginPath(); ctx.arc(u.x, u.y, 9, 0, Math.PI * 2); ctx.fill(); if (u.kind === 'patch') { ctx.fillStyle = '#07060d'; ctx.fillRect(u.x - 5, u.y - 1.5, 10, 3); ctx.fillRect(u.x - 1.5, u.y - 5, 3, 10); } });
     // particles
     s.particles.forEach(q => { ctx.globalAlpha = q.life / 50; ctx.fillStyle = q.color; ctx.fillRect(q.x, q.y, 3, 3); });
     ctx.globalAlpha = 1; ctx.shadowBlur = 0;
+    if (s.flash > 0) { ctx.fillStyle = 'rgba(255,40,40,' + (s.flash / 40) + ')'; ctx.fillRect(0, 0, W(), H()); }
 
     $('score').textContent = 'SCORE ' + s.score;
-    $('level').textContent = 'LEVEL ' + s.level + (s.rapid > 0 ? ' · OVERCLOCK' : '');
+    $('level').textContent = 'LEVEL ' + s.level + (s.boss ? ' · BOSS' : s.rapid > 0 ? ' · OVERCLOCK' : '');
     $('lives').textContent = 'INTEGRITY ' + '♥'.repeat(Math.max(0, s.lives));
     if (s.paused) { ctx.fillStyle = '#cfc6ff'; ctx.font = '32px Courier New'; ctx.textAlign = 'center'; ctx.fillText('PAUSED', W() / 2, H() / 2); }
   }
 
-  function loop() {
+  const STEP = 1000 / 60;
+  let acc = 0, lastT = 0;
+  function loop(t) {
     if (!state.running) return;
-    if (!state.paused) update();
+    if (!lastT) lastT = t;
+    acc = Math.min(acc + (t - lastT), 250); lastT = t;
+    if (state.paused) acc = 0;
+    while (acc >= STEP && state.running) { update(); acc -= STEP; }
     draw();
-    requestAnimationFrame(loop);
+    if (state.running) requestAnimationFrame(loop);
   }
 
   function gameOver() {
-    state.running = false;
+    state.running = false; pointerDown = false;
+    const newBest = state.score > best;
     best = Math.max(best, state.score);
     try { localStorage.setItem('neonbreach_best', best); } catch (e) {}
+    SFX.over();
+    $('boss').classList.add('hidden');
     $('overlay').querySelector('h1').textContent = 'CORE BREACHED';
-    $('overlay').querySelector('p').textContent = 'Final score: ' + state.score;
+    $('intro').textContent = 'Final score: ' + state.score + ' · level ' + state.level + (newBest ? ' · NEW BEST!' : '');
     $('best').textContent = 'Best: ' + best;
     $('start').textContent = 'PLAY AGAIN';
     $('overlay').classList.remove('hidden');
   }
 
-  function start() { reset(); $('overlay').classList.add('hidden'); loop(); }
+  function start() { audio(); reset(); acc = 0; lastT = 0; $('boss').classList.add('hidden'); $('overlay').classList.add('hidden'); requestAnimationFrame(loop); }
 
+  function releaseAll() { for (const k in keys) keys[k] = false; pointerDown = false; }
   window.addEventListener('keydown', e => {
     keys[e.key.length === 1 ? e.key.toLowerCase() : e.key] = true;
-    if (e.key === ' ') e.preventDefault();
+    if (e.key === ' ' || e.key.startsWith('Arrow')) e.preventDefault();
     if ((e.key === 'p' || e.key === 'P') && state && state.running) state.paused = !state.paused;
+    if (e.key === 'm' || e.key === 'M') { muted = !muted; try { localStorage.setItem('neonbreach_muted', muted ? '1' : '0'); } catch (err) {} syncVer(); }
+    if (e.key === 'Enter' && !$('overlay').classList.contains('hidden')) start();
   });
   window.addEventListener('keyup', e => { keys[e.key.length === 1 ? e.key.toLowerCase() : e.key] = false; });
-  cvs.addEventListener('mousemove', e => { if (state) state.player.x = e.clientX - cvs.getBoundingClientRect().left; });
-  cvs.addEventListener('mousedown', () => state && shoot());
-  cvs.addEventListener('touchmove', e => { if (state) state.player.x = e.touches[0].clientX - cvs.getBoundingClientRect().left; e.preventDefault(); }, { passive: false });
-  cvs.addEventListener('touchstart', () => state && shoot());
+  // fix: keys stayed "held" after alt-tab; also auto-pause when the tab is hidden
+  window.addEventListener('blur', releaseAll);
+  document.addEventListener('visibilitychange', () => { if (document.hidden) { releaseAll(); if (state && state.running) state.paused = true; } });
+  const toX = cx => cx - cvs.getBoundingClientRect().left;
+  cvs.addEventListener('mousemove', e => { if (state) state.player.x = toX(e.clientX); });
+  cvs.addEventListener('mousedown', () => { pointerDown = true; });
+  window.addEventListener('mouseup', () => { pointerDown = false; });
+  cvs.addEventListener('touchmove', e => { if (state) state.player.x = toX(e.touches[0].clientX); e.preventDefault(); }, { passive: false });
+  cvs.addEventListener('touchstart', e => { pointerDown = true; if (state) state.player.x = toX(e.touches[0].clientX); e.preventDefault(); }, { passive: false });
+  cvs.addEventListener('touchend', () => { pointerDown = false; });
 
   if (best) $('best').textContent = 'Best: ' + best;
   $('start').addEventListener('click', start);
